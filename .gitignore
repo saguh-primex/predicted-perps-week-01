@@ -1,0 +1,5 @@
+state.json
+bot.log
+bot.pid
+qwen_run1.log
+__pycache__/
