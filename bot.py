@@ -30,12 +30,15 @@ SKEW_MAX = 0.0008
 POSITION_CAP = 0.006
 CYCLE_SECONDS = 30
 HTTP_TIMEOUT = 15
+MAX_RETRIES = 3
+EQUITY_LOG_EVERY = 10
 
 REPO_DIR = Path(__file__).resolve().parent
 STATE_PATH = REPO_DIR / "state.json"
 COMMIT8_PATH = REPO_DIR / "commit8"
 
 ANCHORS = {}
+INSTRUMENT_TICK = Decimal("0.1")
 
 
 class VenueError(Exception):
@@ -55,15 +58,15 @@ def clamp(value, low, high):
 
 
 def round_price(price):
-    """Round to the 0.1 tick grid, respecting Hyperliquid's 5-sig-fig limit."""
+    """Round to the instrument tick, respecting Hyperliquid's 5-sig-fig limit."""
     d = Decimal(str(price))
-    # Hyperliquid 5-sig-fig rule: at price >= 1000 the tick becomes a whole number.
-    if d >= 1000:
-        q = d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-    else:
-        q = d.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
-    if abs(q) >= Decimal("100000"):
-        q = q.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    q = d.quantize(INSTRUMENT_TICK, rounding=ROUND_HALF_UP)
+    # Hyperliquid 5-sig-fig rule: step up to the coarsest grid that keeps
+    # at most 5 significant figures.
+    if q != 0:
+        step = Decimal(1).scaleb(q.adjusted() - 4)
+        if step > INSTRUMENT_TICK:
+            q = q.quantize(step, rounding=ROUND_HALF_UP)
     return q
 
 
@@ -123,7 +126,7 @@ def venue_request(method, path, body=None):
         headers["Content-Type"] = "application/json"
     url = BASE_URL + path
     last_err = None
-    for attempt in range(4):
+    for attempt in range(MAX_RETRIES + 1):
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
@@ -136,12 +139,12 @@ def venue_request(method, path, body=None):
             except Exception:
                 detail = ""
             last_err = VenueError(status, detail)
-            if status in (429, 503) and attempt < 3:
+            if status in (429, 503) and attempt < MAX_RETRIES:
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None
                 try:
                     delay = float(retry_after)
                 except (TypeError, ValueError):
-                    delay = 2.0 * (attempt + 1)
+                    delay = 2.0 ** attempt
                 delay = clamp(delay, 0.2, 30.0)
                 log(f"venue {method} {path} -> {status}; sleeping {delay:.1f}s")
                 time.sleep(delay)
@@ -208,6 +211,41 @@ def fetch_position():
 def fetch_open_orders():
     payload = venue_request("GET", "/v1/orders?status=open")
     return [o for o in _extract_items(payload) if isinstance(o, dict)]
+
+def fetch_price_increment():
+    payload = venue_request("GET", f"/v1/instruments?asset_class={ASSET_CLASS}")
+    for item in _extract_items(payload):
+        if not isinstance(item, dict):
+            continue
+        sym = item.get("symbol") or item.get("instrument") or item.get("market")
+        if sym and sym != SYMBOL:
+            continue
+        raw = item.get("price_increment")
+        if raw in (None, ""):
+            continue
+        try:
+            tick = Decimal(str(raw))
+        except Exception:
+            continue
+        if tick > 0:
+            return tick
+    raise ValueError(f"price_increment missing for {SYMBOL}")
+
+def fetch_equity():
+    payload = venue_request("GET", "/v1/account")
+    containers = [payload]
+    if isinstance(payload, dict) and isinstance(payload.get("account"), dict):
+        containers.append(payload["account"])
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        for key in ("equity", "account_value", "net_liquidation", "total_equity", "balance"):
+            if key in container and container[key] not in (None, ""):
+                try:
+                    return float(container[key])
+                except (TypeError, ValueError):
+                    continue
+    return None
 
 
 def place_order(commit8, n, side, price):
@@ -385,6 +423,7 @@ def run_cycle(state, commit8):
 
 
 def main():
+    global INSTRUMENT_TICK
     if not os.environ.get("CT_API_KEY"):
         log("warning: CT_API_KEY is not set")
     try:
@@ -392,9 +431,19 @@ def main():
     except Exception as exc:
         log(f"fatal: cannot read commit8: {type(exc).__name__}: {exc}")
         return
+    try:
+        INSTRUMENT_TICK = fetch_price_increment()
+        log(f"instrument tick={INSTRUMENT_TICK}")
+    except Exception as exc:
+        log(
+            f"instrument fetch failed, using default tick={INSTRUMENT_TICK}: "
+            f"{type(exc).__name__}: {str(exc)[:200]}"
+        )
     state = load_state()
     log(f"starting steady-perp-desk commit8={commit8} seq={state['seq']}")
+    cycle = 0
     while True:
+        cycle += 1
         started = time.monotonic()
         try:
             run_cycle(state, commit8)
@@ -403,6 +452,17 @@ def main():
             return
         except Exception as exc:
             log(f"cycle error: {type(exc).__name__}: {str(exc)[:200]}")
+        if cycle % EQUITY_LOG_EVERY == 0:
+            try:
+                equity = fetch_equity()
+                if equity is None:
+                    log(f"account equity unavailable cycle={cycle}")
+                else:
+                    log(f"account equity={equity:.2f} cycle={cycle}")
+            except Exception as exc:
+                log(
+                    f"equity fetch failed: {type(exc).__name__}: {str(exc)[:200]}"
+                )
         elapsed = time.monotonic() - started
         time.sleep(max(0.0, CYCLE_SECONDS - elapsed))
 

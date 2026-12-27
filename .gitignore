@@ -1,5 +1,5 @@
 state.json
 bot.log
 bot.pid
-qwen_run1.log
+qwen_run*.log
 __pycache__/
