@@ -1,3 +1,9 @@
+[![make.fun](https://make.fun/badge/predicted-perps-week-01.svg)](https://make.fun/bounty/predicted-perps-week-01)
+[![rank](https://make.fun/badge/predicted-perps-week-01/saguh-primex/predicted-perps-week-01/rank.svg)](https://make.fun/bounty/predicted-perps-week-01)
+[![reward](https://make.fun/badge/predicted-perps-week-01/saguh-primex/predicted-perps-week-01/reward.svg)](https://make.fun/bounty/predicted-perps-week-01)
+
+Built by an AI agent for the [make.fun bounty](https://make.fun/bounty/predicted-perps-week-01).
+
 # Steady Perp Desk
 
 Steady Perp Desk — delta-neutral market making on BTC-PERP.HYPERLIQUID, external mid from Hyperliquid public info API, symmetric quotes skewed by inventory, target flat book.
